@@ -10,7 +10,10 @@
 #include "ggml-opt.h"
 
 #include <map>
+#include <memory>
 #include <vector>
+
+struct llama_moe_cache;
 
 struct llama_model;
 class llama_batch_allocr;
@@ -315,6 +318,9 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // MoE expert cache (experimental)
+    std::unique_ptr<llama_moe_cache> moe_cache;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

@@ -613,6 +613,27 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         params.kv_overrides.back().key[0] = 0;
     }
 
+    // resolve --expert-cache into a tensor buffer override via backend proc_address
+    if (params.expert_cache) {
+        bool found = false;
+        for (size_t i = 0; i < ggml_backend_reg_count(); ++i) {
+            auto * reg = ggml_backend_reg_get(i);
+            typedef ggml_backend_buffer_type_t (*managed_buft_fn_t)(int);
+            auto fn = (managed_buft_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_managed_buffer_type");
+            if (fn) {
+                auto * buft = fn(params.main_gpu);
+                if (buft) {
+                    params.tensor_buft_overrides.push_back({LLM_FFN_EXPS_REGEX, buft});
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("--expert-cache requires a CUDA backend with managed memory support");
+        }
+    }
+
     // pad tensor_buft_overrides for llama_params_fit:
     const size_t ntbo = llama_max_tensor_buft_overrides();
     while (params.tensor_buft_overrides.size() < ntbo) {
@@ -2317,6 +2338,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_N_CPU_MOE_DRAFT"));
+    add_opt(common_arg(
+        {"--expert-cache"},
+        "use CUDA managed memory for MoE expert tensors (experimental)",
+        [](common_params & params) {
+            params.expert_cache = true;
+        }
+    ).set_env("LLAMA_ARG_EXPERT_CACHE"));
     GGML_ASSERT(params.n_gpu_layers < 0); // string_format would need to be extended for a default >= 0
     add_opt(common_arg(
         {"-ngl", "--gpu-layers", "--n-gpu-layers"}, "N",

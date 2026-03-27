@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "llama-moe-cache.h"
 #include "llama-ext.h"
 
 #include <cinttypes>
@@ -370,6 +371,14 @@ llama_context::llama_context(
             sampling.token_ids_full_vocab[i] = i;
         }
     }
+
+    // initialize MoE expert cache if requested
+    if (params.expert_cache) {
+        moe_cache = std::make_unique<llama_moe_cache>();
+        if (!moe_cache->init(model, 0 /* device */)) {
+            moe_cache.reset();
+        }
+    }
 }
 
 llama_context::~llama_context() {
@@ -388,6 +397,9 @@ llama_context::~llama_context() {
                     __func__, ggml_backend_buft_name(buft), size_act / (1024.0*1024.0), size_exp / (1024.0*1024.0));
             }
         }
+    }
+    if (moe_cache) {
+        moe_cache->print_stats();
     }
     ggml_opt_free(opt_ctx);
 }
@@ -1223,6 +1235,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         res->set_inputs(&ubatch);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+    }
+
+    // prefetch predicted-active experts before compute
+    if (moe_cache) {
+        moe_cache->prefetch();
+    }
+
+    // set up eval callback for moe cache LRU updates
+    llama_moe_cache_eval_ctx moe_eval_ctx;
+    if (moe_cache) {
+        moe_eval_ctx.cache     = moe_cache.get();
+        moe_eval_ctx.user_cb   = cparams.cb_eval;
+        moe_eval_ctx.user_data = cparams.cb_eval_user_data;
+        ggml_backend_sched_set_eval_callback(sched.get(),
+            llama_moe_cache_eval_ctx::callback, &moe_eval_ctx);
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
@@ -2913,6 +2940,7 @@ llama_context_params llama_context_default_params() {
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
         /*.kv_unified                  =*/ false,
+        /*.expert_cache                =*/ false,
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
     };

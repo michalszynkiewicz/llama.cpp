@@ -1192,6 +1192,71 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+// managed (unified) memory buffer type
+
+static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_managed_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
+
+    ggml_cuda_set_device(buft_ctx->device);
+
+    void * dev_ptr;
+    cudaError_t err = cudaMallocManaged(&dev_ptr, size);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        GGML_LOG_ERROR("%s: allocating %.2f MiB managed memory on device %d: cudaMallocManaged failed: %s\n",
+                       __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    // Pages default to CPU RAM; GPU creates page table mappings for on-demand migration
+    cudaMemAdvise(dev_ptr, size, cudaMemAdviseSetPreferredLocation, cudaCpuDeviceId);
+    cudaMemAdvise(dev_ptr, size, cudaMemAdviseSetAccessedBy, buft_ctx->device);
+
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
+
+    // Reuse the standard CUDA buffer interface — cudaFree/cudaMemcpy/cudaMemset all work on managed memory
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_buffer_type_managed_interface = {
+    /* .get_name         = */ ggml_backend_cuda_buffer_type_get_name, // reuse so ggml_backend_buft_is_cuda() recognizes this
+    /* .alloc_buffer     = */ ggml_backend_cuda_buffer_type_managed_alloc_buffer,
+    /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
+    /* .get_max_size     = */ NULL, // defaults to SIZE_MAX
+    /* .get_alloc_size   = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+    /* .is_host          = */ NULL,
+};
+
+ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type_managed(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    static ggml_backend_buffer_type ggml_backend_cuda_buffer_types_managed[GGML_CUDA_MAX_DEVICES];
+    static bool initialized = false;
+
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            ggml_backend_cuda_buffer_types_managed[i] = {
+                /* .iface    = */ ggml_backend_cuda_buffer_type_managed_interface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + "_Managed"},
+            };
+        }
+        initialized = true;
+    }
+
+    return &ggml_backend_cuda_buffer_types_managed[device];
+}
+
+static void ggml_backend_cuda_prefetch_range(const void * ptr, size_t size, int device) {
+    ggml_cuda_set_device(device);
+    cudaMemPrefetchAsync(const_cast<void *>(ptr), size, device, cudaStreamPerThread);
+}
+
 /// kernels
 
 typedef void (*ggml_cuda_op_mul_mat_t)(
@@ -5222,6 +5287,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_managed_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_buffer_type_managed;
+    }
+    if (strcmp(name, "ggml_backend_cuda_prefetch_range") == 0) {
+        return (void *)ggml_backend_cuda_prefetch_range;
     }
     return nullptr;
 }
